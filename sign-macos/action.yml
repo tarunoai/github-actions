@@ -71,6 +71,12 @@ inputs:
   notarization-backend:
     description: "Apple JWT signing backend: azure or signer-service. Independent of signing-backend."
     default: "azure"
+  component-signer-client-blob:
+    description: "Blob containing the Linux x86_64 signer-client executable. Required for signer-service notarization."
+    default: ""
+  component-signer-client-sha256:
+    description: "SHA-256 digest of signer-client. Required for signer-service notarization."
+    default: ""
   apple-notarization-akv-key-version:
     description: "Exact Azure key version supplying Apple metadata. Required for signer-service notarization."
     default: ""
@@ -147,9 +153,26 @@ runs:
         AZURE_KEYVAULT_NAME: ${{ inputs.azure-keyvault-name }}
         APPLE_NOTARIZATION_AKV_KEY_NAME: ${{ inputs.apple-notarization-akv-key-name }}
         APPLE_NOTARIZATION_BACKEND: ${{ inputs.notarization-backend }}
+        STORAGE_ACCOUNT: ${{ inputs.storage-account }}
+        STORAGE_CONTAINER: ${{ inputs.storage-container }}
+        COMPONENT_SIGNER_CLIENT_BLOB: ${{ inputs.component-signer-client-blob }}
+        COMPONENT_SIGNER_CLIENT_SHA256: ${{ inputs.component-signer-client-sha256 }}
         APPLE_NOTARIZATION_AKV_KEY_VERSION: ${{ inputs.apple-notarization-akv-key-version }}
         SIGNER_SERVICE_ENDPOINT: ${{ inputs.signer-service-endpoint }}
         NOTARIZATION_SIGNER_SERVICE_PURPOSE: ${{ inputs.notarization-signer-service-purpose }}
         NOTARIZATION_SIGNER_SERVICE_KEY_ID: ${{ inputs.notarization-signer-service-key-id }}
         NOTARIZATION_SIGNER_SERVICE_SPKI_SHA256: ${{ inputs.notarization-signer-service-spki-sha256 }}
-      run: uv run --locked "$ACTION_PATH/scripts/notarize-release-macos.py" "$SIGNED_DIRECTORY"
+      run: |
+        if [[ "$APPLE_NOTARIZATION_BACKEND" == signer-service ]]; then
+          : "${COMPONENT_SIGNER_CLIENT_BLOB:?Missing signer-client blob}"
+          [[ "$COMPONENT_SIGNER_CLIENT_SHA256" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid signer-client SHA-256" >&2; exit 1; }
+          SIGNER_CLIENT_PATH="$(mktemp)"
+          trap 'rm -f "$SIGNER_CLIENT_PATH"' EXIT
+          az storage blob download --auth-mode login --only-show-errors --output none \
+            --account-name "$STORAGE_ACCOUNT" --container-name "$STORAGE_CONTAINER" \
+            --name "$COMPONENT_SIGNER_CLIENT_BLOB" --file "$SIGNER_CLIENT_PATH" --overwrite true
+          printf '%s  %s\n' "$COMPONENT_SIGNER_CLIENT_SHA256" "$SIGNER_CLIENT_PATH" | sha256sum --check --status
+          chmod 700 "$SIGNER_CLIENT_PATH"
+          export SIGNER_CLIENT_PATH
+        fi
+        uv run --locked "$ACTION_PATH/scripts/notarize-release-macos.py" "$SIGNED_DIRECTORY"
