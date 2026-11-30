@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["boto3"]
+# dependencies = ["astral-dev-toolchain-grpcurl==1.9.4", "boto3"]
 #
 # [tool.uv]
 # no-build = true
@@ -20,6 +20,7 @@ explicitly configured signer-service key, without exporting the private key.
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import boto3
@@ -38,33 +40,157 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 NOTARY_URL = "https://appstoreconnect.apple.com/notary/v2/submissions"
+SIGNER_ALGORITHM = "SIGNING_ALGORITHM_ECDSA_P256_SHA256"
 
 
-def signer_signature(digest: bytes) -> bytes:
-    """Use the pinned signer-client to authenticate, verify the key, and sign."""
-    try:
-        result = subprocess.run(
-            [
-                os.environ["SIGNER_CLIENT_PATH"],
-                "--endpoint",
-                os.environ["SIGNER_SERVICE_ENDPOINT"],
-                "--purpose",
-                os.environ["NOTARIZATION_SIGNER_SERVICE_PURPOSE"],
-                "--key-id",
-                os.environ["NOTARIZATION_SIGNER_SERVICE_KEY_ID"],
-                "--spki-sha256",
-                os.environ["NOTARIZATION_SIGNER_SERVICE_SPKI_SHA256"],
-            ],
-            input=digest,
-            capture_output=True,
-            check=True,
-            timeout=35,
+@dataclass(frozen=True, kw_only=True)
+class Signer:
+    """Signer-service configuration pinned to an exact Apple metadata key version."""
+
+    endpoint: str
+    purpose: str
+    key_id: str
+    # Independently configured SHA-256 of DER SubjectPublicKeyInfo, as hex.
+    spki_sha256: str
+    metadata_key_version: str
+
+    def __post_init__(self) -> None:
+        """Reject incomplete key pins and endpoints that are not HTTPS origins."""
+        endpoint = urlsplit(self.endpoint)
+        if (
+            endpoint.scheme != "https"
+            or not endpoint.hostname
+            or endpoint.port not in (None, 443)
+            or endpoint.username is not None
+            or endpoint.path not in ("", "/")
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise ValueError("Signer-service endpoint must be an HTTPS origin")
+        if not all((self.purpose, self.key_id, self.metadata_key_version)):
+            raise ValueError("Incomplete signer-service notarization configuration")
+        if not re.fullmatch(r"[0-9a-f]{32}", self.metadata_key_version):
+            raise ValueError(
+                "Notarization requires an exact Azure metadata key version"
+            )
+        if len(bytes.fromhex(self.spki_sha256)) != 32:
+            raise ValueError("Invalid notarization public key SHA-256")
+
+    @property
+    def hostname(self) -> str:
+        """Return the validated hostname in gRPC address form."""
+        hostname = urlsplit(self.endpoint).hostname
+        return f"[{hostname}]" if ":" in hostname else hostname
+
+    @classmethod
+    def from_environment(cls) -> "Signer":
+        """Load the signer endpoint, key pins, and Azure metadata version."""
+        return cls(
+            endpoint=os.environ["SIGNER_SERVICE_ENDPOINT"],
+            purpose=os.environ["NOTARIZATION_SIGNER_SERVICE_PURPOSE"],
+            key_id=os.environ["NOTARIZATION_SIGNER_SERVICE_KEY_ID"],
+            spki_sha256=os.environ["NOTARIZATION_SIGNER_SERVICE_SPKI_SHA256"].lower(),
+            metadata_key_version=os.environ[
+                "APPLE_NOTARIZATION_AKV_KEY_VERSION"
+            ].lower(),
         )
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError("Signer-client request failed") from None
-    if len(result.stdout) != 64:
-        raise ValueError("Signer-client returned an invalid ES256 signature")
-    return result.stdout
+
+    def sign_digest(self, digest: bytes) -> bytes:
+        """Verify the pinned ES256 key, then sign a digest with that key."""
+        token = oidc_token(f"https://{self.hostname}")
+        keys = self.rpc("GetPublicKeys", {"purpose": self.purpose}, token).get(
+            "publicKeys", []
+        )
+        matches = [key for key in keys if key.get("keyId") == self.key_id]
+        if len(matches) != 1 or matches[0].get("algorithm") != SIGNER_ALGORITHM:
+            raise ValueError(
+                "Signer did not return the pinned notarization key and algorithm"
+            )
+        if (
+            hashlib.sha256(
+                base64.b64decode(matches[0]["spkiDer"], validate=True)
+            ).hexdigest()
+            != self.spki_sha256
+        ):
+            raise ValueError("Notarization public key differs from the independent pin")
+
+        result = self.rpc(
+            "Sign",
+            {
+                "purpose": self.purpose,
+                "digest": base64.b64encode(digest).decode("ascii"),
+            },
+            token,
+        )
+        if (
+            result.get("keyId") != self.key_id
+            or result.get("algorithm") != SIGNER_ALGORITHM
+        ):
+            raise ValueError(
+                "Signer returned a different notarization key or algorithm"
+            )
+        signature = base64.b64decode(result["signature"], validate=True)
+        if len(signature) != 64:
+            raise ValueError("Signer returned an invalid ES256 signature")
+        return signature
+
+    def rpc(self, method: str, body: dict, token: str) -> dict:
+        """Call a signer-service RPC and return its decoded JSON response."""
+        try:
+            result = subprocess.run(
+                [
+                    "grpcurl",
+                    "-import-path",
+                    str(Path(__file__).parent / "notary_signer"),
+                    "-proto",
+                    "service.proto",
+                    "-max-time",
+                    "30",
+                    # Expand the token in grpcurl so it never appears in command arguments.
+                    "-expand-headers",
+                    "-rpc-header",
+                    "authorization: Bearer ${NOTARIZATION_OIDC_TOKEN}",
+                    "-d",
+                    "@",
+                    f"{self.hostname}:443",
+                    f"oaiproto.security.signer.v1.SignerService/{method}",
+                ],
+                input=json.dumps(body),
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=35,
+                env={**os.environ, "NOTARIZATION_OIDC_TOKEN": token},
+            )
+        except (OSError, subprocess.SubprocessError):
+            # grpcurl errors can contain authorization headers; do not expose them.
+            raise RuntimeError(f"Signer-service {method} request failed") from None
+        return json.loads(result.stdout)
+
+
+def oidc_token(audience: str) -> str:
+    """Request a GitHub Actions OIDC token for the signer-service audience."""
+    url = urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+    credential = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    query = [(key, value) for key, value in parse_qsl(url.query) if key != "audience"]
+    query.append(("audience", audience))
+    connection = http.client.HTTPSConnection(url.hostname, port=url.port, timeout=15)
+    try:
+        # http.client does not follow redirects with the GitHub credential.
+        connection.request(
+            "GET",
+            f"{url.path}?{urlencode(query)}",
+            headers={"Authorization": f"Bearer {credential}"},
+        )
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"GitHub OIDC request returned HTTP {response.status}")
+        return json.load(response)["value"]
+    except (OSError, http.client.HTTPException):
+        # Transport errors may include credentials; validation errors above stay specific.
+        raise RuntimeError("GitHub OIDC request failed") from None
+    finally:
+        connection.close()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,7 +204,7 @@ class NotarizationKey:
     key_id: str
     issuer: str
     # When set, signer-service signs JWTs; Azure still supplies Apple account metadata.
-    use_signer_client: bool = False
+    signer: Signer | None = None
 
 
 def base64url(value: bytes) -> str:
@@ -107,14 +233,7 @@ def notarization_key() -> NotarizationKey:
     backend = os.environ.get("APPLE_NOTARIZATION_BACKEND", "azure")
     if backend not in {"azure", "signer-service"}:
         raise ValueError("Invalid notarization backend")
-    use_signer_client = backend == "signer-service"
-    version = (
-        os.environ["APPLE_NOTARIZATION_AKV_KEY_VERSION"].lower()
-        if use_signer_client
-        else ""
-    )
-    if use_signer_client and not re.fullmatch(r"[0-9a-f]{32}", version):
-        raise ValueError("Notarization requires an exact Azure metadata key version")
+    signer = Signer.from_environment() if backend == "signer-service" else None
     key = azure_json(
         "keyvault",
         "key",
@@ -123,15 +242,12 @@ def notarization_key() -> NotarizationKey:
         vault,
         "--name",
         name,
-        *(("--version", version) if use_signer_client else ()),
+        *(("--version", signer.metadata_key_version) if signer else ()),
         "--query",
         '{url:key.kid,key_id:tags."apple-key-id",issuer:tags."apple-issuer-id"}',
     )
     return NotarizationKey(
-        url=key["url"],
-        key_id=key["key_id"],
-        issuer=key["issuer"],
-        use_signer_client=use_signer_client,
+        url=key["url"], key_id=key["key_id"], issuer=key["issuer"], signer=signer
     )
 
 
@@ -151,8 +267,8 @@ def apple_token(key: NotarizationKey) -> str:
         for value in (header, claims)
     )
     digest = hashlib.sha256(signing_input.encode("ascii")).digest()
-    if key.use_signer_client:
-        signature = signer_signature(digest)
+    if key.signer:
+        signature = key.signer.sign_digest(digest)
         return f"{signing_input}.{base64url(signature)}"
     signature = azure_json(
         "rest",
